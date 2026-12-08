@@ -69,7 +69,7 @@ local SCHEMA = {
     {t="combo",id="aim_priority",label="Target Priority",items={"Crosshair","Distance","Low HP"},default=1},
     {t="combo",id="aim_fovstyle",label="FOV Style",items={"Circle","Box","Diamond","Corner Box"},default=1},
     {t="slider",id="aim_fov",label="FOV",min=5,max=900,default=160,suf="px"},
-    {t="slider",id="aim_smooth",label="Smoothing",min=1,max=25,default=8},
+    {t="slider",id="aim_smooth",label="Smoothing",min=1,max=50,default=10},
     {t="slider",id="aim_dz",label="Deadzone",min=0,max=20,default=0,suf="px"},
     {t="toggle",id="aim_team",label="Team Check",default=true},
     {t="toggle",id="aim_wall",label="Wall Check",default=false},
@@ -262,9 +262,30 @@ cfg.hud_bar_x,cfg.hud_bar_y=-1,-1
 local ui={ open=true, x=140,y=90,w=600,h=460, tab=1,
   drag=nil, capture=nil, capture_ok=false, picker=nil, win_grab=nil,
   m={x=0,y=0,down=false,was=false,click=false}, menu_edge=false, tog_edge=false,
-  tog_edge_s=false, tog_edge_e=false, appear=0 }
+  tog_edge_s=false, tog_edge_e=false, appear=0,
+  -- GetTextSize is an engine round-trip and the menu/ESP/HUD measure the same
+  -- handful of labels every frame. Cache by size + string. Dynamic strings
+  -- (distance, FPS, uptime) are capped so the table cannot grow forever; once
+  -- the cap is hit new strings simply take the uncached path.
+  tsc={}, tsn=0 }
 
-local function ts(s,sz) local w,h=draw.GetTextSize(s,sz or 12); return w or 0, h or 12 end
+local function ts(s,sz)
+  sz=sz or 12
+  local b=ui.tsc[sz]
+  if not b then b={}; ui.tsc[sz]=b end
+  local e=b[s]
+  if e then return e[1],e[2] end
+  local w,h=draw.GetTextSize(s,sz)
+  -- Do not memoise a failed/not-ready measurement: the original function always
+  -- re-queried, so a nil on the first frame recovered next frame instead of
+  -- pinning every label to zero width for the session.
+  if w and w>0 then
+    h=h or sz
+    if ui.tsn<8192 then b[s]={w,h}; ui.tsn=ui.tsn+1 end
+    return w,h
+  end
+  return w or 0, h or 12
+end
 local function tmid(x,y,h,s,c,sz) sz=sz or 12; local _,th=ts(s,sz); draw.Text(x,y+(h-th)*0.5,s,c,sz) end
 local function trt(xr,y,h,s,c,sz) sz=sz or 12; local tw,th2=ts(s,sz); draw.Text(xr-tw,y+(h-th2)*0.5,s,c,sz) return tw end
 
@@ -294,7 +315,7 @@ local function taper_seg(x1,y1,x2,y2,t,c,steps)
   if not draw.PolyFilled then
     draw.RectFilled(x1-t*0.5,y1-t*0.5,math.abs(x2-x1)+t,math.abs(y2-y1)+t,c,0); return
   end
-  steps=steps or 8
+  steps=steps or 3
   for i=0,steps-1 do
     local u0,u1=i/steps,(i+1)/steps
     local q=seg_quad(x1+(x2-x1)*u0, y1+(y2-y1)*u0,
@@ -419,12 +440,14 @@ local function w_color(it,x,y,w)
   -- picker was opened. the menu only counts as live once it has faded in.
   local over=inside(sx-4,y,sw+8,top)
   local hot=over and ui.appear>0.9
-  swatch_checker(sx,sy,sw,sh,{0.13,0.15,0.20,1},{0.08,0.09,0.13,1},4)
   -- top-down sheen so the chip reads as a lit surface instead of a flat block
   local al=(c[4] or 1)*(theme.opacity or 1)
+  -- the checker only shows through a translucent chip. drawing it under every
+  -- opaque swatch was ~44 rects per colour per frame for no visible change.
+  if al<0.999 then swatch_checker(sx,sy,sw,sh,{0.13,0.15,0.20,1},{0.08,0.09,0.13,1},6) end
   grad_v(sx,sy,sw,sh,
     {c[1]+(1-c[1])*0.26,c[2]+(1-c[2])*0.26,c[3]+(1-c[3])*0.26,al},
-    {c[1]*0.70,c[2]*0.70,c[3]*0.70,al}, 12)
+    {c[1]*0.70,c[2]*0.70,c[3]*0.70,al}, 8)
   draw.Rect(sx,sy,sw,sh, a(hot and theme.accent or theme.line, hot and 0.95 or 1), 3, 1)
   if hot then glow(sx,sy,sw,sh, theme.accent, 2) end
   if hot and ui.m.click then
@@ -505,7 +528,7 @@ local function picker_draw()
   draw.Rect(hx-3,hy2-3,hw2+6,6,{1,1,1,1},1,1.5)
   -- alpha ramp over a checkerboard so a fading color stays visible
   local ax,ay=svx,svy+svh+10; local aw,ah=svw+8+hw2,12
-  swatch_checker(ax,ay,aw,ah,{0.13,0.15,0.20,1},{0.08,0.09,0.13,1},4)
+  swatch_checker(ax,ay,aw,ah,{0.13,0.15,0.20,1},{0.08,0.09,0.13,1},8)
   grad_h(ax,ay,aw,ah,{huecol[1],huecol[2],huecol[3],0},{huecol[1],huecol[2],huecol[3],1},40)
   draw.Rect(ax,ay,aw,ah,a(theme.line,1),0,1)
   if inside(ax,ay,aw,ah) and ui.m.click then p.drag="al" end
@@ -518,7 +541,7 @@ local function picker_draw()
   if p.color=="c_accent" then theme.accent={fin[1],fin[2],fin[3],1} end
   -- live preview chip + hex readout
   local px,py=svx,ay+ah+10
-  swatch_checker(px,py,44,26,{0.13,0.15,0.20,1},{0.08,0.09,0.13,1},4)
+  if p.al<0.999 then swatch_checker(px,py,44,26,{0.13,0.15,0.20,1},{0.08,0.09,0.13,1},6) end
   draw.RectFilled(px,py,44,26,fin,3)
   draw.Rect(px,py,44,26,a(theme.line,1),3,1)
   local r8=math.floor(fin[1]*255); local g8=math.floor(fin[2]*255); local b8=math.floor(fin[3]*255)
@@ -627,7 +650,7 @@ function SNOW.draw(x,y,w,h,alpha)
         draw.Line(fx-c3*L,fy-s3*L,fx+c3*L,fy+s3*L,col,1)
         draw.CircleFilled(fx,fy,math.max(0.7,f.r*0.32),{cc[1],cc[2],cc[3],a},6)
         -- side branches on the biggest crystals, one pair per arm.
-        if f.z>0.84 then
+        if f.z>0.88 then
           local bl=L*0.34
           for k=0,5 do
             local ang=f.rot+k*1.0472
@@ -657,23 +680,38 @@ local function draw_menu()
   local ctop=y+TOPBAR_H
   local ncol=2; local colw=(cw-PAD*2-GUT)/ncol; local colx={cx+PAD, cx+PAD+colw+GUT}
 
-  local placed={}; local coly={0,0}
-  for _,g in ipairs(SCHEMA[ui.tab].groups) do
-    -- a group can opt out with show(): the Aimbot tab uses this to swap the
-    -- camera-aimbot and silent-aim panels under the Aimbot Type dropdown, so
-    -- only the active mode's settings occupy the page (and the layout).
-    if not g.show or g.show() then
-      local gh=30; for _,it in ipairs(g.items) do gh=gh+row_h(it) end
-      local c=(coly[1]<=coly[2]) and 1 or 2
-      placed[#placed+1]={g=g,c=c,oy=coly[c],h=gh}
-      coly[c]=coly[c]+gh+GUT
-    end
+  -- The layout only depends on the active tab, the visible group set (the
+  -- Aimbot Type dropdown swaps groups through show()) and the window width.
+  -- Rebuilding the ~90 row tables every frame was pure churn; the height still
+  -- animates through approach() below.
+  if ui.lay_w~=w or ui.lay_mode~=cfg.aim_mode then
+    ui.lay={}; ui.lay_w=w; ui.lay_mode=cfg.aim_mode
   end
-  local contentH=math.max(coly[1],coly[2]); if contentH>0 then contentH=contentH-GUT end
+  local lay=ui.lay[ui.tab]
+  if not lay then
+    local placed={}; local coly={0,0}
+    for _,g in ipairs(SCHEMA[ui.tab].groups) do
+      -- a group can opt out with show(): the Aimbot tab uses this to swap the
+      -- camera-aimbot and silent-aim panels under the Aimbot Type dropdown, so
+      -- only the active mode's settings occupy the page (and the layout).
+      if not g.show or g.show() then
+        local gh=30; for _,it in ipairs(g.items) do gh=gh+row_h(it) end
+        local c=(coly[1]<=coly[2]) and 1 or 2
+        placed[#placed+1]={g=g,c=c,oy=coly[c],h=gh}
+        coly[c]=coly[c]+gh+GUT
+      end
+    end
+    local contentH=math.max(coly[1],coly[2]); if contentH>0 then contentH=contentH-GUT end
+    lay={placed=placed,contentH=contentH}
+    ui.lay[ui.tab]=lay
+  end
+  local contentH=lay.contentH
   local sideH=6+#SCHEMA*26
   ui.h=approach("winh", TOPBAR_H+math.max(contentH,sideH)+PAD, 18)
   local h=ui.h
-  SNOW.update(72,w,h)
+  -- 48 flakes instead of 72: the snow is the single largest draw-call block in
+  -- the menu and the difference is not visible at menu scale.
+  SNOW.update(48,w,h)
 
   -- soft drop shadow, then framed window
   for i=4,1,-1 do draw.RectFilled(x-i*2.5, y-i*1.5, w+i*5, h+i*4, {0,0,0,0.09*theme.opacity}, theme.round+i*2) end
@@ -682,7 +720,7 @@ local function draw_menu()
   -- topbar fades downward, lighter at the very top
   grad_v(x+theme.round,y,w-theme.round*2,TOPBAR_H,
     {theme.panel_hi[1],theme.panel_hi[2],theme.panel_hi[3],0.34*theme.opacity},
-    {theme.panel[1],theme.panel[2],theme.panel[3],0.12*theme.opacity}, 48)
+    {theme.panel[1],theme.panel[2],theme.panel[3],0.12*theme.opacity}, 24)
   -- crisp single frame, with a faint inner echo line for depth
   draw.Rect(x,y,w,h, a(theme.line,0.95), theme.round, 1)
   draw.Rect(x+3,y+3,w-6,h-6, a(theme.line,0.22), theme.round, 1)
@@ -699,7 +737,7 @@ local function draw_menu()
   else draw.RectFilled(dx-3,dy-3,6,6, a(theme.accent,1), 1) end
   -- product line, sat just past the diamond so it reads as part of the lockup
   tmid(dx+11, y, TOPBAR_H, "Operation One", a(theme.sub,1), 12)
-  trt(x+w-PAD,y+12,16,"v1.0", a(theme.faint,1),10)
+  trt(x+w-PAD,y+12,16,"v1.1", a(theme.faint,1),10)
 
   -- vertical tab rail
   local sy=ctop+6
@@ -724,7 +762,7 @@ local function draw_menu()
 
   -- flat sections: numbered index + small caps label + hairline rule
   local secn=0
-  for _,pl in ipairs(placed) do
+  for _,pl in ipairs(lay.placed) do
     local g=pl.g; local gx=colx[pl.c]; local gy=ctop+pl.oy; local gh=pl.h
     secn=secn+1
     local num=string.format("%02d",secn)
@@ -833,6 +871,8 @@ local AC={}
 -- with it, so a memo is never reused across frames.
 AC.frame=0
 function AC.child(inst,name) return inst:FindFirstChild(name) end
+function AC.children(inst) return inst:GetChildren() end
+function AC.descendants(inst) return inst:GetDescendants() end
 function AC.pos(inst) return inst.Position end
 function AC.size(inst) return inst.Size end
 function AC.trans(inst) return inst.Transparency end
@@ -842,6 +882,8 @@ function AC.campos() return camera.GetPosition() end
 function AC.hp(h) return h.Health end
 function AC.maxhp(h) return h.MaxHealth end
 function AC.tool(m) return m:FindFirstChildOfClass("Tool") end
+function AC.hum(m) return m:FindFirstChildOfClass("Humanoid") end
+AC.char_bones={"head","torso","hip1","LowerTorso","UpperTorso"}
 -- write a bone position into a reusable slot. nil means the bone is genuinely
 -- absent, and the slot is cleared so aim_src can still tell "no real bone
 -- here" from "not filled in yet".
@@ -872,14 +914,14 @@ end
 local function refresh_char_models()
   char_models={}
   local ws=game.Workspace; if not ws then return end
-  for _,c in ipairs(call(function() return ws:GetChildren() end) or {}) do
+  for _,c in ipairs(call(AC.children,ws) or {}) do
     if c.ClassName=="Model" then
       local hrp=call(AC.child,c,"HumanoidRootPart")
       local hum=call(AC.child,c,"Humanoid")
-      if not hum then hum=call(function() return c:FindFirstChildOfClass("Humanoid") end) end
+      if not hum then hum=call(AC.hum,c) end
       if hrp and hum then
         local cb={}
-        for _,bn in ipairs({"head","torso","hip1","LowerTorso","UpperTorso"}) do
+        for _,bn in ipairs(AC.char_bones) do
           local bp=call(AC.child,c,bn)
           if bp then cb[bn]=bp end
         end
@@ -914,16 +956,18 @@ end
 -- reasonably close, so the assignment only changes when it really has to.
 local function match_char(hx,hy,hz,prev_addr)
   local best,bd=nil,MATCH_R2
-  local pmodel,pdata=nil,nil
   for model,data in pairs(char_models) do
     local px=data.px
     if px then
       local dx,dy,dz=hx-px,hy-data.py,hz-data.pz; local d=dx*dx+dy*dy+dz*dz
+      -- keep the previous assignment while it is still close. returning here
+      -- preserves the old "previous match wins" rule but skips the rest of the
+      -- character list instead of scanning it to find a best that is discarded
+      -- anyway.
+      if prev_addr and d<MATCH_R2*2.25 and data.addr==prev_addr then return model end
       if d<bd then bd=d; best=model end
-      if prev_addr and not pdata and d<MATCH_R2*2.25 and data.addr==prev_addr then pmodel=model; pdata=data end
     end
   end
-  if pmodel then return pmodel end
   return best
 end
 
@@ -945,7 +989,7 @@ local function scan_vm()
   if tnow-char_last>0.3 then char_last=tnow; pcall(refresh_char_models) end
   refresh_char_pos()
   local cam=call(AC.campos)
-  for _,vm in ipairs(call(function() return vf:GetChildren() end) or {}) do
+  for _,vm in ipairs(call(AC.children,vf) or {}) do
     if vm.Name=="Viewmodel" then
       -- the record is keyed by the viewmodel's ADDRESS, never by the instance.
       --
@@ -968,8 +1012,22 @@ local function scan_vm()
         rec={}   -- no stable identity: this frame's record only, never cached
       end
       rec.seen=tnow
-      local torso=call(AC.child,vm,"torso")
-      local head=call(AC.child,vm,"head")
+      -- Cache the viewmodel's part references on the record. The part tree is
+      -- stable for the lifetime of the viewmodel, so doing FindFirstChild for
+      -- torso/head plus all ten bones every frame was ~13 engine tree walks per
+      -- player per tick for no benefit. Re-resolve at most once a second, or
+      -- immediately when a cached read fails, so a recycled viewmodel recovers
+      -- on the next frame.
+      local refs=rec.refs
+      if (not refs) or (tnow-(rec.rt or 0)>1.0) then
+        refs={}
+        refs.torso=call(AC.child,vm,"torso")
+        refs.head=call(AC.child,vm,"head")
+        for i=1,#BONE_LIST do refs[i]=call(AC.child,vm,BONE_LIST[i]) end
+        rec.refs=refs; rec.rt=tnow
+      end
+      local torso,head=refs.torso,refs.head
+      if not (torso and head) then rec.rt=0 end
       if torso and head then
         local tp=call(AC.pos,torso); local tsz=call(AC.size,torso); local ttr=call(AC.trans,torso) or 0
         if tp and tsz and tsz.X>0.1 and tsz.Y>0.1 and ttr<1 then
@@ -985,9 +1043,10 @@ local function scan_vm()
             local bvs=rec.bv
             if not bvs then bvs={}; rec.bv=bvs end
             local mnx,mny,mnz,mxx,mxy,mxz=1e9,1e9,1e9,-1e9,-1e9,-1e9; local bc=0
+            local badref=false
             for i=1,#BONE_LIST do
               local bn=BONE_LIST[i]
-              local b=call(AC.child,vm,bn)
+              local b=refs[i]
               local p,sz
               if b then p=call(AC.pos,b); sz=call(AC.size,b) end
               if p and sz and sz.X>0 then
@@ -1000,14 +1059,17 @@ local function scan_vm()
                 if p.X+hx>mxx then mxx=p.X+hx end; if p.Y+hy>mxy then mxy=p.Y+hy end; if p.Z+hz>mxz then mxz=p.Z+hz end
               else
                 bones[bn]=nil
+                if b and not p then badref=true end
               end
             end
+            if badref then rec.rt=0 end
             if bc>=5 then
               local hx,hy,hz
               if bones.head then hx,hy,hz=bones.head.x,bones.head.y,bones.head.z else hx,hy,hz=tp.X,tp.Y,tp.Z end
               local model=match_char(hx,hy,hz,rec.addr)
               if model then
                 local data=char_models[model]
+                if rec.addr~=data.addr then rec.tt=nil end
                 rec.addr=data.addr
                 local hp,mhp=100,100
                 local ok1,v1=pcall(AC.hp,data.hum)
@@ -1060,8 +1122,15 @@ local function scan_vm()
                   ab.head=AC.bone(ab.head,bd and bd.head)
                   ab.torso=AC.bone(ab.torso,(bd and bd.torso) or (bd and bd.UpperTorso) or (bd and bd.LowerTorso))
                   ab.hip1=AC.bone(ab.hip1,(bd and bd.hip1) or (bd and bd.LowerTorso) or (bd and bd.UpperTorso))
-                  local tool=call(AC.tool,model)
-                  rec.tool=tool and call(AC.name,tool) or nil
+                  -- weapon identity only needs to follow a weapon switch, not
+                  -- a render frame. FindFirstChildOfClass is a tree walk and
+                  -- the name read is another engine call; 4Hz is invisible on
+                  -- a label and removes it from the per-frame budget.
+                  if not rec.tt or tnow>=rec.tt then
+                    rec.tt=tnow+0.25
+                    local tool=call(AC.tool,model)
+                    rec.tool=tool and call(AC.name,tool) or nil
+                  end
                 else
                   -- confirmed dead. the record stays (so the scratch tables are
                   -- still reused) but the player leaves the ESP immediately,
@@ -1090,7 +1159,7 @@ local function scan_vm()
               end
             end
           end
-        end
+        else rec.rt=0 end
       end
     end
   end
@@ -1130,7 +1199,11 @@ end
 -- against Lua's hard 200-local limit ("main function has more than 200 local
 -- variables" at load). every top-level local costs a slot whether or not it is
 -- used, so these are grouped: 1 local here instead of 6.
-local TUNE={ bone_switch=14, esp_alpha_floor=0.25, obj_alpha_floor=0.25 }
+local TUNE={ bone_switch=14, esp_alpha_floor=0.25, obj_alpha_floor=0.25,
+  -- shared bone order tables: these were allocated per player, per frame by
+  -- the aimbot / silent aim / triggerbot candidate loops.
+  aim_order={"head","torso","hip1","arm1","arm2","leg1","leg2"},
+  arm_order={"arm1","arm2"}, leg_order={"leg1","leg2"} }
 local function frame_cam()
   if TUNE.cam then return TUNE.cam end
   local c=call(function() return camera.GetPosition() end)
@@ -1139,6 +1212,14 @@ local function frame_cam()
   return TUNE.cam
 end
 local function cam_dist(x,y,z) local cam=frame_cam(); if not cam then return 0 end return math.sqrt(TUNE.cam2-2*(cam.X*x+cam.Y*y+cam.Z*z)+(x*x+y*y+z*z)) end
+-- squared distance for range tests and depth comparisons. the ESP used to take
+-- a sqrt for every player (and 17 more for every china hat) just to compare
+-- against a squared or relative threshold.
+AC.dist2=function(x,y,z)
+  local cam=frame_cam(); if not cam then return 0 end
+  local d=TUNE.cam2-2*(cam.X*x+cam.Y*y+cam.Z*z)+(x*x+y*y+z*z)
+  return d>0 and d or 0
+end
 local function offscreen_dir(wx,wy,wz)
   local cam=camera.GetPosition(); local look=camera.GetLookVector(); if not cam or not look then return nil end
   local dx,dy,dz=wx-cam.X,wy-cam.Y,wz-cam.Z
@@ -1169,6 +1250,17 @@ local XH_R={tx=0,ty=0,tv=false,ph=0}
 local function aim_step(ex,ey,sm)
   if sm<=1 then return ex,ey end
   return ex/sm, ey/sm
+end
+-- Slightly soften the configured smoothing value: the UI range is now 1-50,
+-- and the effective divisor is 20% above the raw value so the old 8-10 setting
+-- lands around 10-12. 1 still snaps. Stored on TUNE to avoid another top-level
+-- local (the main chunk is close to Lua's 200-local limit).
+TUNE.aim_soft=function(raw)
+  raw=math.max(1,math.floor(raw or 1))
+  if raw<=1 then return 1 end
+  local v=math.floor(raw*1.2+0.5)
+  if v>50 then v=50 end
+  return v
 end
 
 -- MoveMouse truncates sub-pixel deltas, so carry the remainder. without this
@@ -1309,7 +1401,7 @@ local function run_aimbot()
       -- one text line, so a bone that is merely a hair closer will not steal the
       -- lock, but a clearly closer one will. result is still "closest to
       -- crosshair", just not twitching between two bones a pixel apart.
-      local order={"head","torso","hip1","arm1","arm2","leg1","leg2"}
+      local order=TUNE.aim_order
       local c,md=nil,1e9
       local locked=aim_bone_lock
       if locked and (p.name or p.key)~=aim_target then locked=nil end
@@ -1332,7 +1424,7 @@ local function run_aimbot()
     -- both limbs are scored; same bone_switch hysteresis as Closest keeps the pick
     -- from flicking between two limbs that are a pixel apart.
     if cfg.aim_bone==4 or cfg.aim_bone==5 then
-      local order=(cfg.aim_bone==4) and {"arm1","arm2"} or {"leg1","leg2"}
+      local order=(cfg.aim_bone==4) and TUNE.arm_order or TUNE.leg_order
       local c,md=nil,1e9
       local locked=aim_bone_lock
       if locked and (p.name or p.key)~=aim_target then locked=nil end
@@ -1449,7 +1541,7 @@ local function run_aimbot()
     aim_dz_state=0
     return
   end
-  local sm=math.max(1,math.floor(cfg.aim_smooth or 1))
+  local sm=TUNE.aim_soft(cfg.aim_smooth)
   local aimx,aimy=best.sx,best.sy
   local dx,dy=aimx-cx,aimy-cy
   local dist=math.sqrt(dx*dx+dy*dy)
@@ -1472,9 +1564,15 @@ local function run_aimbot()
 end
 
 local function shoot_origin()
+  -- Called by both silent aim and the radar in the same frame. Cache the
+  -- resolved origin on the frame id, like frame_cam does, so the local player
+  -- lookup and HeadPosition read happen once instead of twice.
+  if TUNE.origin_fid==AC.frame then return TUNE.origin end
+  TUNE.origin_fid=AC.frame
   local o; local lp=entity.GetLocalPlayer()
   if lp then pcall(function() o=lp.HeadPosition end) end
-  if not o then pcall(function() o=camera.GetPosition() end) end
+  if not o then o=frame_cam() end
+  TUNE.origin=o
   return o
 end
 
@@ -1498,12 +1596,21 @@ local function run_esp()
   -- with min=25, `<=` would hide the ESP at exactly its lowest setting.
   local op=clamp((cfg.esp_alpha or 100)/100,0,1)
   if op<TUNE.esp_alpha_floor then return end
+  -- one chroma sample per frame instead of one per player: hsv() allocated a
+  -- fresh table for every target even though the hue was identical.
+  local chroma_base=cfg.esp_chroma and chroma() or nil
+  local maxd=cfg.esp_maxdist or 3000
+  local maxd2=maxd*maxd
+  -- box2d is eight world-to-screen projections. Only pay for it when something
+  -- derived from the screen AABB is actually enabled; head dot / skeleton /
+  -- hat can run straight off the bone projections.
+  local want_box=cfg.esp_box or cfg.esp_hp or cfg.esp_name or cfg.esp_dist or cfg.esp_weapon or cfg.esp_tracer
   for _,p in ipairs(vm_players) do
     local head=p.bones.head
-    local dist=head and cam_dist(head.x,head.y,head.z) or 0
-    if (cfg.esp_maxdist>=3000 or dist<=cfg.esp_maxdist) and (cfg.esp_team or not p.friend) then
-      local base=col.c_enemy
-      if cfg.esp_chroma then base=chroma() end
+    local d2=head and AC.dist2(head.x,head.y,head.z) or 0
+    if (maxd>=3000 or d2<=maxd2) and (cfg.esp_team or not p.friend) then
+      local base=chroma_base or col.c_enemy
+      local dist=math.sqrt(d2)
       -- china hat apex in screen space. the name has to clear it, otherwise the
       -- text sits right on the apex and hides the hat, so the apex is
       -- projected once here and reused by the hat drawing further down.
@@ -1513,7 +1620,12 @@ local function run_esp()
         local hx,hy,hv=W2S(head.x,head.y+1.16*hat_s,head.z)
         hat_x,hat_y,hat_v=hx,hy,hv
       end
-      local mnx,mny,mxx,mxy=box2d(p.aabb)
+      -- NOTE: box2d returns four values. Do not wrap the call in an and/or
+      -- expression here: Lua's logical operators collapse a multi-return call
+      -- to a single value, which silently left mny/mxx/mxy nil and made the
+      -- whole ESP pass throw inside its pcall.
+      local mnx,mny,mxx,mxy
+      if want_box and p.aabb then mnx,mny,mxx,mxy=box2d(p.aabb) end
       if mnx then
         local bx,by,bw,bh=mnx-3,mny-3,(mxx-mnx)+6,(mxy-mny)+6
         local c=a(base,op)
@@ -1552,27 +1664,27 @@ local function run_esp()
         local ax2,ay2,av=hat_x,hat_y,hat_v
         local hc=cfg.esp_chroma and base or (col.c_hat or base)
         if av then
-          local xs,ys,ds={},{},{}
+          local xs,ys,ds2={},{},{}
           local ok=true
           for i=0,15 do
             local t=i/16*math.pi*2
             local wx=head.x+math.cos(t)*rad; local wz=head.z+math.sin(t)*rad
             local sx,sy,v=W2S(wx,brimy,wz)
             if not v then ok=false; break end
-            xs[i+1]=sx; ys[i+1]=sy; ds[i+1]=cam_dist(wx,brimy,wz)
+            xs[i+1]=sx; ys[i+1]=sy; ds2[i+1]=AC.dist2(wx,brimy,wz)
           end
           if ok then
-            local hd=cam_dist(head.x,head.y,head.z)
+            local hd2=AC.dist2(head.x,head.y,head.z)
             -- rim of the brim, drawn as a closed ring
             for i=1,16 do
               local j=i%16+1
-              local dd=(ds[i]+ds[j])*0.5
-              local k=(dd>hd) and 0.40 or 1
+              local dd=(ds2[i]+ds2[j])*0.5
+              local k=(dd>hd2) and 0.40 or 1
               draw.Line(xs[i],ys[i],xs[j],ys[j], a(hc,op*k*0.85), 1)
             end
             -- ribs from the apex down to every other rim point
             for i=1,16,2 do
-              local k=(ds[i]>hd) and 0.40 or 1
+              local k=(ds2[i]>hd2) and 0.40 or 1
               draw.Line(ax2,ay2,xs[i],ys[i], a(hc,op*k), 1)
             end
           end
@@ -1600,8 +1712,8 @@ end
 
 local PARTCLS={Part=true,MeshPart=true,UnionOperation=true,WedgePart=true}
 local obj_cache={}; local obj_last=-1
-local function find_part(inst,depth) for _,c in ipairs(call(function() return inst:GetChildren() end) or {}) do if PARTCLS[c.ClassName] then return c end end
-  if depth>0 then for _,c in ipairs(call(function() return inst:GetChildren() end) or {}) do if c.ClassName=="Model" or c.ClassName=="Folder" then local r=find_part(c,depth-1); if r then return r end end end end return nil end
+local function find_part(inst,depth) for _,c in ipairs(call(AC.children,inst) or {}) do if PARTCLS[c.ClassName] then return c end end
+  if depth>0 then for _,c in ipairs(call(AC.children,inst) or {}) do if c.ClassName=="Model" or c.ClassName=="Folder" then local r=find_part(c,depth-1); if r then return r end end end end return nil end
 local GADGETS={
   Bomb={"BOMB","obj_bomb","c_bomb"}, Defuser={"DEFUSER","obj_bomb","c_bomb"},
   Claymore={"CLAYMORE","obj_traps","c_claymore"}, ProximityAlarm={"PROX ALARM","obj_traps","c_claymore"},
@@ -1650,7 +1762,7 @@ local AIM_SKIPCLS={Backpack=true,StarterGear=true,PlayerGui=true,CoreGui=true,Re
 local AIM_SKIPNAME={WarehouseMenu=true,Packages=true,Items=true}
 local aim_gad_parts={}; local aim_gad_plast=-1
 local function aim_gad_scan(inst,depth)
-  for _,c in ipairs(call(function() return inst:GetChildren() end) or {}) do
+  for _,c in ipairs(call(AC.children,inst) or {}) do
     local cn,nm
     if not pcall(function() cn=c.ClassName end) then cn="" end
     if not pcall(function() nm=c.Name end) then nm="" end
@@ -1665,6 +1777,14 @@ local function aim_gad_scan(inst,depth)
   end
 end
 local function scan_gadgets()
+  -- The gadget cache only feeds the three "Target Utility" options. With them
+  -- off (the default) the 5Hz walk of Workspace and the per-frame rebuild were
+  -- entirely wasted work, and the main menu is exactly where that walk is most
+  -- expensive.
+  if not (cfg.aim_drone or cfg.silent_drone or cfg.trig_drone) then
+    if #gadget_cache>0 then gadget_cache={} end
+    return
+  end
   local t=now()
   if t-aim_gad_plast>0.2 then aim_gad_plast=t
     aim_gad_parts={}; local ws=game.Workspace; if ws then pcall(aim_gad_scan,ws,2) end
@@ -1677,7 +1797,7 @@ local function scan_gadgets()
 end
 local function model_parts(m)
   local out={}
-  for _,c in ipairs(call(function() return m:GetDescendants() end) or {}) do
+  for _,c in ipairs(call(AC.descendants,m) or {}) do
     if PARTCLS[c.ClassName] then out[#out+1]=c; if #out>=40 then break end end
   end
   return out
@@ -1704,7 +1824,7 @@ local function gadget_friendly(m)
 end
 local function scan_obj()
   obj_cache={}; local ws=game.Workspace
-  for _,m in ipairs(call(function() return ws:GetChildren() end) or {}) do
+  for _,m in ipairs(call(AC.children,ws) or {}) do
     if m.ClassName=="Model" then
       local g=GADGETS[m.Name]
       if g and cfg[g[2]] and not gadget_friendly(m) then local parts=model_parts(m); local prt=parts[1] or find_part(m,3)
@@ -1770,7 +1890,7 @@ local OUT_FIT={0,0,0,0,false}
 local function outline_object(o,c,sw,sh)
   OUT_FIT[5]=false
   local ab=o.aabb; if not ab then return end
-  local pos=o.part.Position; if not pos then return end
+  local pos=call(AC.pos,o.part); if not pos then return end
   local x0,y0,z0=pos.X+ab[1],pos.Y+ab[2],pos.Z+ab[3]
   local x1,y1,z1=pos.X+ab[4],pos.Y+ab[5],pos.Z+ab[6]
   local limx,limy=sw*1.5,sh*1.5
@@ -1811,10 +1931,11 @@ local function run_obj_esp()
   local t=now(); if t-obj_last>1 then obj_last=t; pcall(scan_obj) end
   local sw,sh=scr()
   local tsz2=math.max(8,tsz-1)
+  local maxd=cfg.obj_maxdist or 3000; local maxd2=maxd*maxd
   for _,o in ipairs(obj_cache) do
     if utility.IsValid(o.part) then local pos=o.part.Position
-      if pos then local dist=cam_dist(pos.X,pos.Y,pos.Z)
-        if cfg.obj_maxdist>=3000 or dist<=cfg.obj_maxdist then local c=a(col[o.ck],op)
+      if pos then local d2=AC.dist2(pos.X,pos.Y,pos.Z)
+        if maxd>=3000 or d2<=maxd2 then local c=a(col[o.ck],op)
           local drawb=cfg.obj_outline and o.aabb
           if drawb then outline_object(o,(op>0.9) and a(col[o.ck],0.9) or c,sw,sh) end
           -- labels sit just outside the box: name centred above its top edge,
@@ -1836,7 +1957,7 @@ local function run_obj_esp()
             local px=clamp(lx-tw*0.5,2,sw-tw-2)
             draw.Text(px,ty,o.label,c,tsz)
           end
-          if show and cfg.obj_dist then local dl=string.format("%.0fm",dist); local tw=ts(dl,tsz2)
+          if show and cfg.obj_dist then local dl=string.format("%.0fm",math.sqrt(d2)); local tw=ts(dl,tsz2)
             local px=clamp(lx-tw*0.5,2,sw-tw-2)
             draw.Text(px,by,dl,{1,1,1,op},tsz2)
           end
@@ -2023,7 +2144,7 @@ local ND = (function()
     if PARTCLS[cn] then local tr; if pcall(function() tr=o.Transparency end) then return tr end return nil end
     local r=call(function() return o:FindFirstChild("Root") end)
     if r then local tr; if pcall(function() tr=r.Transparency end) then return tr end end
-    for _,c in ipairs(call(function() return o:GetChildren() end) or {}) do
+    for _,c in ipairs(call(AC.children,o) or {}) do
       if PARTCLS[c.ClassName] then local tr; if pcall(function() tr=c.Transparency end) then return tr end end
     end
     return nil
@@ -2120,7 +2241,7 @@ local ND = (function()
 
   -- flat listing of one container we already trust. no recursion, no descent test.
   local function nade_scan_container(inst)
-    local cs=call(function() return inst:GetChildren() end)
+    local cs=call(AC.children,inst)
     if not cs or not cs[1] then return end
     for _,c in ipairs(cs) do nade_visit(c,inst,0) end
   end
@@ -2129,7 +2250,7 @@ local ND = (function()
   local function nade_sweep_tick(slice)
     if #nade_sweep==0 then
       local ws=game.Workspace; if not ws then return end
-      local cs=call(function() return ws:GetChildren() end)
+      local cs=call(AC.children,ws)
       if cs then nade_sweep[1]={cs=cs,i=1,inst=ws,depth=3} end
     end
     local budget=slice or nade_slice
@@ -2139,7 +2260,7 @@ local ND = (function()
       else
         local c=fr.cs[fr.i]; fr.i=fr.i+1; budget=budget-1
         if nade_visit(c,fr.inst,fr.depth) and fr.depth>0 then
-          local cs=call(function() return c:GetChildren() end)
+          local cs=call(AC.children,c)
           if cs and cs[1] then
             nade_sweep[#nade_sweep+1]={cs=cs,i=1,inst=c,depth=fr.depth-1}
           end
@@ -2245,10 +2366,15 @@ local function run_crosshair()
   local sw,sh=scr(); local cx,cy=sw*0.5,sh*0.5
   -- Follow Target parks the crosshair on the bone the aim pass picked, using
   -- the same screen point as the target line. When the aimbot is off (or has
-  -- no target inside its FOV) it falls back to the on-screen bone nearest the
-  -- screen centre, so the toggle works on its own instead of doing nothing.
+  -- no target inside its FOV) it falls back to the nearest on-screen bone, but
+  -- only inside the active FOV - Follow Target must not pull the crosshair to a
+  -- player outside the configured aim/silent FOV.
   if cfg.xh_follow then
-    if cfg.aim_on and XH_R.tv then
+    local use_silent=cfg.aim_mode==2
+    local fstyle=use_silent and cfg.silent_fovstyle or cfg.aim_fovstyle
+    local fov=use_silent and cfg.silent_fov or cfg.aim_fov
+    local centerx,centery=sw*0.5,sh*0.5
+    if cfg.aim_on and XH_R.tv and fov_inside(fstyle,fov,XH_R.tx,XH_R.ty,centerx,centery) then
       cx,cy=XH_R.tx,XH_R.ty
     else
       local bd,bx,by=1e18,nil,nil
@@ -2257,8 +2383,8 @@ local function run_crosshair()
           local b=p.bones.head or p.bones.torso
           if b then
             local sx,sy,v=W2S(b.x,b.y,b.z)
-            if v then
-              local d=(sx-sw*0.5)*(sx-sw*0.5)+(sy-sh*0.5)*(sy-sh*0.5)
+            if v and fov_inside(fstyle,fov,sx,sy,centerx,centery) then
+              local d=(sx-centerx)*(sx-centerx)+(sy-centery)*(sy-centery)
               if d<bd then bd=d; bx,by=sx,sy end
             end
           end
@@ -2358,8 +2484,7 @@ local function rad_one(p,idx,R)
   local py=R.cy-(dx*R.fx+dz*R.fz)*(R.rsz*0.5-8)/R.rng
   -- blips use the Player swatch; chroma only swaps the hue, radar Opacity
   -- multiplies on top of the swatch alpha.
-  local c=col.c_enemy or {0.95,0.35,0.4,1}
-  if cfg.esp_chroma then c=chroma() end
+  local c=R.base or col.c_enemy or {0.95,0.35,0.4,1}
   local ca=(c[4] or 1)*R.al
   if mate then ca=ca*0.5 end
   -- facing tick: the target's own LookVector, run through the same
@@ -2432,6 +2557,7 @@ local function run_radar()
   local fl=math.sqrt(fx*fx+fz*fz); if fl<1e-6 then fl=1 end
   fx,fz=fx/fl,fz/fl
   local R=rad_s
+  R.base=cfg.esp_chroma and chroma() or col.c_enemy
   R.rx,R.rsz,R.rng,R.al=rx,rsz,rng,al
   R.cx,R.cy=cx,cy
   R.fx,R.fz=fx,fz
@@ -2443,13 +2569,19 @@ local function run_radar()
   if not o then o=camera.GetPosition() end
   if not o then return end
   R.ox,R.oy,R.oz=o.X,o.Y,o.Z
-  -- name -> live player object, used only for the facing tick. Rebuilt in place
-  -- (never a fresh table) so the radar does not churn garbage every frame.
-  for k in pairs(R.pmap) do R.pmap[k]=nil end
-  if entity.GetPlayers then
-    local ok,plist=pcall(entity.GetPlayers)
-    if ok and plist then
-      for _,ep in ipairs(plist) do if ep.Name then R.pmap[ep.Name]=ep end end
+  -- name -> live player object, used only for the facing tick. Kept in one
+  -- table and refreshed on a 0.5s tick: the facing stub only updates at 10Hz,
+  -- so rebuilding it and calling entity.GetPlayers every render frame was
+  -- pure garbage.
+  local nt=now()
+  if not R.pmap_t or nt-R.pmap_t>=0.5 then
+    R.pmap_t=nt
+    for k in pairs(R.pmap) do R.pmap[k]=nil end
+    if entity.GetPlayers then
+      local ok,plist=pcall(entity.GetPlayers)
+      if ok and plist then
+        for _,ep in ipairs(plist) do if ep.Name then R.pmap[ep.Name]=ep end end
+      end
     end
   end
   for idx,p in ipairs(vm_players) do pcall(rad_one,p,idx,R) end
@@ -2713,7 +2845,7 @@ local function run_silent()
       -- same hysteresis as the camera aimbot's Closest, and for the same reason:
       -- a hard bone lock turns "closest to crosshair" into "closest when the
       -- target was acquired". TUNE.bone_switch px of stickiness instead of a lock.
-      local order={"head","torso","hip1","arm1","arm2","leg1","leg2"}
+      local order=TUNE.aim_order
       local c,md=nil,1e9
       local locked=silent_bone_lock
       if locked and (p.name or p.key)~=silent_target then locked=nil end
@@ -2733,7 +2865,7 @@ local function run_silent()
     -- "Arms"/"Legs" re-pick the nearer limb every frame, with the same hysteresis
     -- the Closest option uses so the point does not flick between the two limbs.
     if cfg.silent_bone==4 or cfg.silent_bone==5 then
-      local order=(cfg.silent_bone==4) and {"arm1","arm2"} or {"leg1","leg2"}
+      local order=(cfg.silent_bone==4) and TUNE.arm_order or TUNE.leg_order
       local c,md=nil,1e9
       local locked=silent_bone_lock
       if locked and (p.name or p.key)~=silent_target then locked=nil end
@@ -2822,8 +2954,9 @@ local function run_silent()
   bestv=Vector3.New(best.b.x,best.b.y,best.b.z)
   local sx,sy=nil,nil
   if cfg.silent_tline then
-    local px,py,v=W2S(best.b.x,best.b.y,best.b.z)
-    if v then sx,sy=px,py end
+    -- cand_for already projected this bone to screen space; reuse it instead
+    -- of issuing a second world-to-screen for the line endpoint.
+    sx,sy=best.sx,best.sy
   end
   bsx,bsy=sx,sy
   -- target line. visible whenever a target is acquired, key held or not - the
@@ -2909,7 +3042,7 @@ local function run_trigger()
   for _,p in ipairs(vm_players) do
     if not (cfg.trig_team and p.friend) then
       if mode==6 then
-        for _,bn in ipairs({"head","torso","hip1","arm1","arm2","leg1","leg2"}) do
+        for _,bn in ipairs(TUNE.aim_order) do
           local b=aim_src(p,bn)
           if b then
             local sx,sy,v=W2S(b.x,b.y,b.z)
@@ -2922,7 +3055,7 @@ local function run_trigger()
       elseif mode==4 or mode==5 then
         -- Arms / Legs: whichever limb on that pair the crosshair is nearer,
         -- re-picked every frame.
-        for _,bn in ipairs((mode==4) and {"arm1","arm2"} or {"leg1","leg2"}) do
+        for _,bn in ipairs((mode==4) and TUNE.arm_order or TUNE.leg_order) do
           local b=aim_src(p,bn)
           if b then
             local sx,sy,v=W2S(b.x,b.y,b.z)
@@ -3173,7 +3306,15 @@ function OnFrame()
     theme.accent2=theme.accent2_base
   end
   update_input()
-  pcall(scan_vm)
+  -- scan_vm is the expensive part of the overlay: it reads every viewmodel's
+  -- bones. Nothing consumes vm_players unless one of these features is on, so
+  -- skip the whole sweep when they are all disabled (e.g. menu-only use).
+  local need_vm=cfg.esp_on or cfg.rad_on or cfg.alert_on
+    or (cfg.xh_on and cfg.xh_follow)
+    or (cfg.aim_mode~=2 and cfg.aim_on)
+    or (cfg.aim_mode==2 and cfg.silent_on)
+    or cfg.trig_on
+  if need_vm then pcall(scan_vm) end
   pcall(scan_gadgets)
   pcall(run_aimbot)
   pcall(run_silent)
@@ -3199,6 +3340,6 @@ function OnFrame()
   end
 end
 
-pcall(function() notify.Success("Ego v1.0 loaded","Right Shift to toggle menu",5) end)
+pcall(function() notify.Success("Ego v1.1 loaded","Right Shift to toggle menu",5) end)
 
  
