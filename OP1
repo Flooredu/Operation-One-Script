@@ -230,6 +230,7 @@ local SCHEMA = {
     {t="toggle",id="hud_bar",label="Feature Bar",default=true},
     {t="note",label="Drag HUD panels to move"},
     {t="note",label="them; the spot is saved."},
+    {t="button",id="ui_calibrate",label="Calibrate Clicks"},
     {t="button",id="unload",label="Unload Ego"},
   }},
 } },
@@ -258,9 +259,15 @@ end end end
 cfg.hud_mark_x,cfg.hud_mark_y=-1,-1
 cfg.hud_keys_x,cfg.hud_keys_y=-1,-1
 cfg.hud_bar_x,cfg.hud_bar_y=-1,-1
+-- click-space calibration (Settings > Calibrate Clicks). the overlay draws in
+-- draw space but GetMousePos reports the OS cursor in its own space; on scaled
+-- (or differently sized) displays those differ, and a click lands above/below
+-- the widget it is on. the two-point calibration measures that transform.
+-- identity until it is run, so an untouched profile behaves exactly as before.
+cfg.ui_cal_on=false; cfg.ui_cal_ax=1; cfg.ui_cal_ay=1; cfg.ui_cal_bx=0; cfg.ui_cal_by=0
 
 local ui={ open=true, x=140,y=90,w=600,h=460, tab=1,
-  drag=nil, capture=nil, capture_ok=false, picker=nil, win_grab=nil,
+  drag=nil, capture=nil, capture_ok=false, picker=nil, win_grab=nil, cal=nil,
   m={x=0,y=0,down=false,was=false,click=false}, menu_edge=false, tog_edge=false,
   tog_edge_s=false, tog_edge_e=false, appear=0,
   -- GetTextSize is an engine round-trip and the menu/ESP/HUD measure the same
@@ -737,7 +744,7 @@ local function draw_menu()
   else draw.RectFilled(dx-3,dy-3,6,6, a(theme.accent,1), 1) end
   -- product line, sat just past the diamond so it reads as part of the lockup
   tmid(dx+11, y, TOPBAR_H, "Operation One", a(theme.sub,1), 12)
-  trt(x+w-PAD,y+12,16,"v1.1", a(theme.faint,1),10)
+  trt(x+w-PAD,y+12,16,"v1.2", a(theme.faint,1),10)
 
   -- vertical tab rail
   local sy=ctop+6
@@ -789,8 +796,51 @@ local function draw_menu()
 end
 
 local function update_input()
-  ui.m.x,ui.m.y=mouse_pos()
+  local rx,ry=mouse_pos()
+  ui.rmx,ui.rmy=rx,ry
+  -- map the OS cursor into the overlay's draw space before anything hit-tests
+  -- it. without this, a display scale (or a differently sized game window)
+  -- makes every click land above/below the widget it is actually on.
+  if cfg.ui_cal_on then
+    local ax=cfg.ui_cal_ax or 1; local ay=cfg.ui_cal_ay or 1
+    if ax<0.05 then ax=1 end
+    if ay<0.05 then ay=1 end
+    ui.m.x=(rx-(cfg.ui_cal_bx or 0))/ax
+    ui.m.y=(ry-(cfg.ui_cal_by or 0))/ay
+  else
+    ui.m.x,ui.m.y=rx,ry
+  end
   local d=ekey(0x01); ui.m.click=d and not ui.m.was; ui.m.down=d; ui.m.was=d
+  -- calibration overlay owns the press while it is up. the marker tells the
+  -- user where to point, so the raw reading at that instant is the sample we
+  -- need - no hit test against a transform we do not know yet.
+  if ui.cal then
+    local c=ui.cal; local sw,sh=scr()
+    c.dx=c.step==1 and sw*0.28 or sw*0.72
+    c.dy=c.step==1 and sh*0.28 or sh*0.72
+    if ekey(0x1B) then ui.cal=nil; ui.m.click=false; return end
+    if ui.m.click then
+      c.pts[c.step]={mx=rx,my=ry,dx=c.dx,dy=c.dy}
+      if c.step==1 then c.step=2
+      else
+        local p1,p2=c.pts[1],c.pts[2]
+        local ax=(p2.mx-p1.mx)/(p2.dx-p1.dx)
+        local ay=(p2.my-p1.my)/(p2.dy-p1.dy)
+        if ax>0.2 and ax<5 and ay>0.2 and ay<5 then
+          cfg.ui_cal_on=true
+          cfg.ui_cal_ax=ax; cfg.ui_cal_ay=ay
+          cfg.ui_cal_bx=p1.mx-ax*p1.dx; cfg.ui_cal_by=p1.my-ay*p1.dy
+          cfg_dirty=true
+          pcall(function() notify.Success("Clicks calibrated",string.format("scale %.2fx / %.2fy",ax,ay),4) end)
+        else
+          pcall(function() notify.Warning("Calibration failed","re-run and click the marker each time",4) end)
+        end
+        ui.cal=nil
+      end
+      ui.m.click=false
+    end
+    return
+  end
   if not d and ui.drag and ui.drag.k~="slider" then ui.drag=nil end
   if ui.drag and ui.drag.k=="win" then local sw,sh=scr(); ui.x=clamp(ui.m.x-ui.drag.ox,0,sw-ui.w); ui.y=clamp(ui.m.y-ui.drag.oy,0,sh-ui.h) end
   if ui.drag and (ui.drag.k=="hud_mark" or ui.drag.k=="hud_keys"
@@ -1760,40 +1810,76 @@ end
 -- that would otherwise register as live traps.
 local AIM_SKIPCLS={Backpack=true,StarterGear=true,PlayerGui=true,CoreGui=true,RemoteEvent=true}
 local AIM_SKIPNAME={WarehouseMenu=true,Packages=true,Items=true}
-local aim_gad_parts={}; local aim_gad_plast=-1
-local function aim_gad_scan(inst,depth)
-  for _,c in ipairs(call(AC.children,inst) or {}) do
+local aim_gad_parts={}
+-- resumable gadget walk. the old version recursed the whole Workspace in one
+-- call every 0.2s, so every Target Utility tick landed as a frame-long hitch
+-- and the overlay felt like it stalled. the walk is now a queue spread over
+-- frames (breadth-first, so direct Workspace children are checked first): each
+-- frame visits a bounded number of nodes, and the last complete list keeps
+-- feeding the aim/trigger passes while the next sweep is in progress.
+local AG={qi={},qd={},qh=1,qn=0,build=nil,nextscan=0}
+
+local function aim_gad_step()
+  local n=0
+  while n<150 and AG.qh<=AG.qn do
+    local c=AG.qi[AG.qh]; local depth=AG.qd[AG.qh]
+    AG.qi[AG.qh]=nil; AG.qd[AG.qh]=nil; AG.qh=AG.qh+1; n=n+1
     local cn,nm
     if not pcall(function() cn=c.ClassName end) then cn="" end
     if not pcall(function() nm=c.Name end) then nm="" end
     if not (AIM_SKIPCLS[cn] or AIM_SKIPNAME[nm]) then
       local lb=AIM_TARGETS[nm]
       if lb then
-        local prt=find_part(c,3); if prt then aim_gad_parts[#aim_gad_parts+1]={prt=prt,lb=lb} end
+        local prt=find_part(c,3); if prt then AG.build[#AG.build+1]={prt=prt,lb=lb} end
       elseif depth>0 and (cn=="Model" or cn=="Folder") then
-        aim_gad_scan(c,depth-1)
+        local cs=call(AC.children,c)
+        if cs then for _,ch in ipairs(cs) do AG.qn=AG.qn+1; AG.qi[AG.qn]=ch; AG.qd[AG.qn]=depth-1 end end
       end
     end
+  end
+  if AG.qh>AG.qn then
+    -- sweep finished: publish it and don't start the next one immediately
+    aim_gad_parts=AG.build or aim_gad_parts
+    AG.build=nil
+    AG.nextscan=now()+0.75
   end
 end
 local function scan_gadgets()
   -- The gadget cache only feeds the three "Target Utility" options. With them
-  -- off (the default) the 5Hz walk of Workspace and the per-frame rebuild were
-  -- entirely wasted work, and the main menu is exactly where that walk is most
-  -- expensive.
+  -- off (the default) the walk and the per-frame rebuild were entirely wasted
+  -- work, and the main menu is exactly where that walk is most expensive.
   if not (cfg.aim_drone or cfg.silent_drone or cfg.trig_drone) then
     if #gadget_cache>0 then gadget_cache={} end
+    if #aim_gad_parts>0 then aim_gad_parts={} end
+    AG.build=nil; AG.qh=1; AG.qn=0
     return
   end
-  local t=now()
-  if t-aim_gad_plast>0.2 then aim_gad_plast=t
-    aim_gad_parts={}; local ws=game.Workspace; if ws then pcall(aim_gad_scan,ws,2) end
+  if AG.build then
+    aim_gad_step()
+  elseif now()>=AG.nextscan then
+    AG.build={}; AG.qh=1; AG.qn=0
+    local ws=game.Workspace
+    if ws then
+      local cs=call(AC.children,ws)
+      if cs then for _,c in ipairs(cs) do AG.qn=AG.qn+1; AG.qi[AG.qn]=c; AG.qd[AG.qn]=2 end end
+    end
+    aim_gad_step()
   end
-  gadget_cache={}
+  -- refresh positions into the same table instead of rebuilding it every frame
+  local n=0
   for _,g in ipairs(aim_gad_parts) do
     local prt=g.prt
-    if utility.IsValid(prt) then local p=prt.Position; if p then gadget_cache[#gadget_cache+1]={x=p.X,y=p.Y,z=p.Z,lb=g.lb} end end
+    if utility.IsValid(prt) then
+      local p=prt.Position
+      if p then
+        n=n+1
+        local d=gadget_cache[n]
+        if not d then d={}; gadget_cache[n]=d end
+        d.x,d.y,d.z,d.lb=p.X,p.Y,p.Z,g.lb
+      end
+    end
   end
+  for i=n+1,#gadget_cache do gadget_cache[i]=nil end
 end
 local function model_parts(m)
   local out={}
@@ -3135,6 +3221,32 @@ local function run_trigger()
   pcall(utility.MouseClick,"left")
 end
 
+-- two-point click calibration overlay. a full-screen dim keeps the menu behind
+-- it visible but out of the way; the marker is drawn exactly where the user has
+-- to point, so the raw cursor reading taken on that click is the sample the
+-- transform is solved from (see update_input).
+function ui.draw_cal()
+  local c=ui.cal; if not c then return end
+  local sw,sh=scr()
+  draw.RectFilled(0,0,sw,sh,{0,0,0,0.55},0)
+  local dx=c.step==1 and sw*0.28 or sw*0.72
+  local dy=c.step==1 and sh*0.28 or sh*0.72
+  local r=13+2*math.sin(now()*5)
+  pcall(draw.Circle,dx,dy,r+12,{1,1,1,0.18},32,1)
+  pcall(draw.Circle,dx,dy,r+5,{1,0.85,0.2,0.45},32,1)
+  pcall(draw.CircleFilled,dx,dy,r,{1,0.85,0.2,0.95},32)
+  pcall(draw.Circle,dx,dy,r,{1,1,1,1},32,1.5)
+  draw.Line(dx-r-6,dy,dx+r+6,dy,{1,1,1,0.55},1)
+  draw.Line(dx,dy-r-6,dx,dy+r+6,{1,1,1,0.55},1)
+  local t1=c.step==1 and "CALIBRATE CLICKS   1 / 2" or "CALIBRATE CLICKS   2 / 2"
+  local t2="click exactly on the marker"
+  local t3="ESC to cancel"
+  local w1=ts(t1,17); local w2=ts(t2,12); local w3=ts(t3,11)
+  draw.Text((sw-w1)*0.5,dy-70,t1,{1,1,1,1},17)
+  draw.Text((sw-w2)*0.5,dy-46,t2,{0.80,0.86,0.96,0.95},12)
+  draw.Text((sw-w3)*0.5,dy+52,t3,{0.75,0.78,0.84,0.75},11)
+end
+
 getgenv=getgenv or function() return _G end
 
 -- ===== config =====
@@ -3283,6 +3395,10 @@ for _,tab in ipairs(SCHEMA) do for _,g in ipairs(tab.groups) do for _,it in ipai
   elseif it.id=="cfg_save" then it._cb=function() cfg_save() end
   elseif it.id=="cfg_load" then it._cb=function() cfg_load() end
   elseif it.id=="cfg_reset" then it._cb=function() cfg_reset() end
+  elseif it.id=="ui_calibrate" then it._cb=function()
+    ui.picker=nil; ui.capture=nil; ui.drag=nil; ui.win_grab=nil
+    ui.cal={step=1,pts={}}
+  end
   end
 end end end
 
@@ -3332,6 +3448,7 @@ function OnFrame()
   -- first claim on a press; the deferred ui.win_grab handoff at the end of
   -- run_hud then lets an empty-space click drag the whole window.
   pcall(run_hud)
+  if ui.cal then pcall(ui.draw_cal) end
   -- debounced autosave: any widget that touches a setting flags the profile
   -- dirty and it is written out at most once a second.
   if cfg_dirty and cfg.cfg_auto then
@@ -3340,6 +3457,6 @@ function OnFrame()
   end
 end
 
-pcall(function() notify.Success("Ego v1.1 loaded","Right Shift to toggle menu",5) end)
+pcall(function() notify.Success("Ego v1.2 loaded","Right Shift to toggle menu",5) end)
 
  
